@@ -10,6 +10,7 @@ Env variables:
 """
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from urllib.parse import quote
 
@@ -26,6 +27,7 @@ USER_SESSION = os.environ.get("USER_SESSION", "")
 ACCESS_KEY = os.environ.get("ACCESS_KEY", "")
 
 client = TelegramClient(StringSession(USER_SESSION), API_ID, API_HASH)
+PROGRESS = {}
 POST_RE = re.compile(r"^([A-Za-z0-9_]{4,64})/(\d+)$")
 
 
@@ -98,17 +100,40 @@ async def info(post: str = Query(...), key: str = Query("")):
     }
 
 
+@app.get("/progress")
+async def progress(tid: str = Query(...), key: str = Query("")):
+    if ACCESS_KEY and key != ACCESS_KEY:
+        return err(401, "Access key galat hai")
+    st = PROGRESS.get(tid[:40])
+    if not st:
+        return {"ok": False}
+    return {"ok": True, "sent": st["sent"], "total": st["total"], "done": st["done"], "error": st["error"]}
+
+
 @app.get("/file")
-async def file(post: str = Query(...), key: str = Query("")):
+async def file(post: str = Query(...), key: str = Query(""), tid: str = Query("")):
     msg, e = await load_message(post, key)
     if e:
         return e
     name = file_name(msg, post)
     size = msg.file.size or 0
 
+    state = {"sent": 0, "total": size, "done": False, "error": False, "t": time.time()}
+    if tid:
+        if len(PROGRESS) > 200:
+            for k in sorted(PROGRESS, key=lambda x: PROGRESS[x]["t"])[:100]:
+                PROGRESS.pop(k, None)
+        PROGRESS[tid[:40]] = state
+
     async def gen():
-        async for chunk in client.iter_download(msg.media, request_size=1024 * 1024):
-            yield chunk
+        try:
+            async for chunk in client.iter_download(msg.media, request_size=1024 * 1024):
+                state["sent"] += len(chunk)
+                yield chunk
+            state["done"] = True
+        except BaseException:
+            state["error"] = True
+            raise
 
     ascii_name = name.encode("ascii", "ignore").decode() or "download"
     headers = {
