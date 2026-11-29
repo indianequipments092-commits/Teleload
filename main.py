@@ -12,11 +12,12 @@ import os
 import re
 import time
 from contextlib import asynccontextmanager
+from email.utils import format_datetime
 from urllib.parse import quote
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
@@ -111,25 +112,59 @@ async def progress(tid: str = Query(...), key: str = Query("")):
 
 
 @app.get("/file")
-async def file(post: str = Query(...), key: str = Query(""), tid: str = Query("")):
+async def file(request: Request, post: str = Query(...), key: str = Query(""), tid: str = Query("")):
     msg, e = await load_message(post, key)
     if e:
         return e
     name = file_name(msg, post)
     size = msg.file.size or 0
 
-    state = {"sent": 0, "total": size, "done": False, "error": False, "t": time.time()}
+    # Range support: Chrome beech me toote download ko wahin se resume kar sake
+    start, end, status = 0, max(size - 1, 0), 200
+    rng = request.headers.get("range")
+    if rng and size:
+        mm = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+        if mm and (mm.group(1) or mm.group(2)):
+            if mm.group(1):
+                start = int(mm.group(1))
+                end = int(mm.group(2)) if mm.group(2) else size - 1
+            else:
+                start = max(0, size - int(mm.group(2)))
+                end = size - 1
+            if start >= size or start > end:
+                return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+            end = min(end, size - 1)
+            status = 206
+    length = (end - start + 1) if size else None
+
+    state = {"sent": start, "total": size, "done": False, "error": False, "t": time.time()}
     if tid:
         if len(PROGRESS) > 200:
             for k in sorted(PROGRESS, key=lambda x: PROGRESS[x]["t"])[:100]:
                 PROGRESS.pop(k, None)
         PROGRESS[tid[:40]] = state
 
+    CH = 1024 * 1024
+    aligned = (start // CH) * CH
+    skip = start - aligned
+
     async def gen():
+        remaining = length
+        first = True
         try:
-            async for chunk in client.iter_download(msg.media, request_size=1024 * 1024):
+            async for chunk in client.iter_download(msg.media, offset=aligned, request_size=CH):
+                if first and skip:
+                    chunk = chunk[skip:]
+                first = False
+                if remaining is not None:
+                    if len(chunk) > remaining:
+                        chunk = chunk[:remaining]
+                    remaining -= len(chunk)
                 state["sent"] += len(chunk)
-                yield chunk
+                if chunk:
+                    yield chunk
+                if remaining is not None and remaining <= 0:
+                    break
             state["done"] = True
         except BaseException:
             state["error"] = True
@@ -139,7 +174,13 @@ async def file(post: str = Query(...), key: str = Query(""), tid: str = Query(""
     headers = {
         "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}",
         "Cache-Control": "no-store",
+        "Accept-Ranges": "bytes",
+        "ETag": f'"{post.replace("/", "-")}-{size}"',
     }
-    if size:
-        headers["Content-Length"] = str(size)
-    return StreamingResponse(gen(), media_type=msg.file.mime_type or "application/octet-stream", headers=headers)
+    if msg.date:
+        headers["Last-Modified"] = format_datetime(msg.date, usegmt=True)
+    if length is not None:
+        headers["Content-Length"] = str(length)
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(gen(), status_code=status, media_type=msg.file.mime_type or "application/octet-stream", headers=headers)
